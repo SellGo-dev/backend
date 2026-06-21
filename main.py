@@ -56,6 +56,7 @@ KRW_TO_VND = 18.5
 DEFAULT_SHIPPING_FEE_VND = 35_000
 DEFAULT_SHOPEE_FEE_RATE = 0.08
 DEFAULT_TARGET_MARGIN_RATE = 0.25
+GEMINI_MODEL_NAME = "gemini-2.5-flash"
 
 MVP_PRODUCTS: list[dict[str, Any]] = [
     {
@@ -323,11 +324,6 @@ def _generate_trend_insight_with_gemini(
     features: TrendFeatures,
 ) -> AITrendInsight | None:
     try:
-        import google.generativeai as genai
-
-        settings = get_settings()
-        genai.configure(api_key=settings.gemini_api_key)
-        model = genai.GenerativeModel("gemini-1.5-flash")
         prompt = TREND_INSIGHT_PROMPT_TEMPLATE.format(
             text=trend.text[:1000],
             hashtags=", ".join(trend.hashtag_names),
@@ -344,8 +340,8 @@ def _generate_trend_insight_with_gemini(
             collect_rate=features.collect_rate,
             comment_ratio=features.comment_ratio,
         )
-        response = model.generate_content(prompt)
-        data = _parse_json_object(response.text or "")
+        text = _generate_gemini_text(prompt)
+        data = _parse_json_object(text)
         if not data:
             return None
 
@@ -463,11 +459,6 @@ def extract_product_keyword(trend: NormalizedTrend) -> str:
 
 def _extract_keyword_with_gemini(trend: NormalizedTrend) -> str | None:
     try:
-        import google.generativeai as genai
-
-        settings = get_settings()
-        genai.configure(api_key=settings.gemini_api_key)
-        model = genai.GenerativeModel("gemini-1.5-flash")
         prompt = (
             "아래 베트남 TikTok 뷰티 게시물에서 네이버 쇼핑 검색에 쓸 "
             "한국어 상품 키워드 1개만 출력하세요. 다른 설명 없이 키워드만.\n\n"
@@ -475,8 +466,7 @@ def _extract_keyword_with_gemini(trend: NormalizedTrend) -> str | None:
             f"해시태그: {', '.join(trend.hashtag_names)}\n"
             f"검색 해시태그: {trend.search_hashtag or ''}"
         )
-        response = model.generate_content(prompt)
-        keyword = (response.text or "").strip().split("\n")[0].strip('"\' ')
+        keyword = _generate_gemini_text(prompt).strip().split("\n")[0].strip('"\' ')
         return keyword or None
     except Exception:
         return None
@@ -629,13 +619,8 @@ def generate_listing(
 
 def _generate_listing_with_gemini(system_prompt: str) -> ListingResult | None:
     try:
-        import google.generativeai as genai
-
-        settings = get_settings()
-        genai.configure(api_key=settings.gemini_api_key)
-        model = genai.GenerativeModel("gemini-1.5-flash")
-        response = model.generate_content(system_prompt)
-        data = _parse_json_object(response.text or "")
+        text = _generate_gemini_text(system_prompt)
+        data = _parse_json_object(text)
         if not data:
             return None
         hashtags = data.get("hashtags") or []
@@ -712,6 +697,21 @@ def _bounded_float(value: Any, *, default: float) -> float:
     except (TypeError, ValueError):
         return default
     return max(0.0, min(1.0, number))
+
+
+def _generate_gemini_text(prompt: str) -> str:
+    from google import genai
+
+    settings = get_settings()
+    if not settings.gemini_api_key:
+        return ""
+
+    client = genai.Client(api_key=settings.gemini_api_key)
+    response = client.models.generate_content(
+        model=GEMINI_MODEL_NAME,
+        contents=prompt,
+    )
+    return response.text or ""
 
 
 # ---------------------------------------------------------------------------
