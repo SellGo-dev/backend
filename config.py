@@ -19,16 +19,24 @@ def get_settings() -> "Settings":
 
 
 class Settings:
-    """`.env` 에 넣을 값 — NAVER 2개 + GEMINI 1개."""
+    """`.env` 에 넣을 외부 서비스 설정."""
 
     naver_client_id: str | None
     naver_client_secret: str | None
     gemini_api_key: str | None
+    apify_api_token: str | None
+    apify_tiktok_actor_id: str
+    aws_region: str
+    dynamodb_trend_table: str | None
 
     def __init__(self) -> None:
         self.naver_client_id = _clean(os.getenv("NAVER_CLIENT_ID"))
         self.naver_client_secret = _clean(os.getenv("NAVER_CLIENT_SECRET"))
         self.gemini_api_key = _clean(os.getenv("GEMINI_API_KEY"))
+        self.apify_api_token = _clean(os.getenv("APIFY_API_TOKEN"))
+        self.apify_tiktok_actor_id = _clean(os.getenv("APIFY_TIKTOK_ACTOR_ID")) or "clockworks/tiktok-scraper"
+        self.aws_region = _clean(os.getenv("AWS_REGION")) or "ap-northeast-2"
+        self.dynamodb_trend_table = _clean(os.getenv("DYNAMODB_TREND_TABLE"))
 
     @property
     def naver_configured(self) -> bool:
@@ -37,6 +45,14 @@ class Settings:
     @property
     def gemini_configured(self) -> bool:
         return bool(self.gemini_api_key)
+
+    @property
+    def apify_configured(self) -> bool:
+        return bool(self.apify_api_token)
+
+    @property
+    def dynamodb_configured(self) -> bool:
+        return bool(self.dynamodb_trend_table)
 
 
 def _clean(value: str | None) -> str | None:

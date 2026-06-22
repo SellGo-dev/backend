@@ -8,10 +8,11 @@ from __future__ import annotations
 
 import json
 import re
+from datetime import datetime, timezone
 from typing import Any
 
 import requests
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import Body, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
@@ -24,6 +25,9 @@ from preprocess import (
     TrendFeatures,
     preprocess_payload,
 )
+from adapters.apify_tiktok import normalize_apify_tiktok_post
+from repositories.trend_signal_repository import TrendSignalRepository, TrendSignalRepositoryError
+from services.apify_client import ApifyConfigurationError, collect_tiktok_posts
 
 # ---------------------------------------------------------------------------
 # FastAPI 앱
@@ -245,6 +249,34 @@ class ProcessTrendResponse(BaseModel):
     ai_insight: AITrendInsight
     sourcing: SourcingResult
     listing: ListingResult
+
+
+class CollectTikTokRequest(BaseModel):
+    hashtags: list[str] = Field(
+        default_factory=lambda: ["myphamhanquoc", "goclamdep", "kbeauty"],
+        description="Apify TikTok Scraper에 넘길 hashtag 목록",
+    )
+    limit: int | None = Field(default=None, ge=1, le=20, description="results_per_page의 호환 alias")
+    results_per_page: int = Field(default=5, ge=1, le=20)
+    proxy_country_code: str = Field(default="VN")
+    skip_ads: bool = Field(default=True)
+    save_to_dynamodb: bool = Field(default=True)
+
+
+class CollectTikTokItemResult(BaseModel):
+    post_id: str | None = None
+    status: str
+    error: str | None = None
+    signal_id: str | None = None
+
+
+class CollectTikTokResponse(BaseModel):
+    requested: int
+    collected: int
+    processed: int
+    saved: int
+    failed: int
+    items: list[CollectTikTokItemResult]
 
 
 # ---------------------------------------------------------------------------
@@ -736,6 +768,9 @@ def health_check() -> dict[str, Any]:
         "status": "ok",
         "naver_configured": settings.naver_configured,
         "gemini_configured": settings.gemini_configured,
+        "apify_configured": settings.apify_configured,
+        "dynamodb_configured": settings.dynamodb_configured,
+        "dynamodb_trend_table": settings.dynamodb_trend_table,
     }
 
 
@@ -854,6 +889,106 @@ def create_listing(payload: ListingGenerateRequest) -> ListingGenerateResponse:
     )
 
 
+@app.get("/api/trends/live")
+def get_live_trends(limit: int = Query(default=20, ge=1, le=100)) -> dict[str, Any]:
+    """DynamoDB에 저장된 최신 실제 trend signal 목록 조회."""
+    try:
+        repository = TrendSignalRepository()
+        items = repository.get_latest_trend_signals(limit=limit)
+    except TrendSignalRepositoryError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"DynamoDB 조회 실패: {exc}") from exc
+
+    return {
+        "source": "dynamodb",
+        "count": len(items),
+        "items": items,
+    }
+
+
+@app.post("/api/jobs/collect-tiktok", response_model=CollectTikTokResponse)
+def collect_tiktok_job(payload: CollectTikTokRequest | None = Body(default=None)) -> CollectTikTokResponse:
+    """
+    Apify TikTok Scraper를 실행하고 각 post를 기존 Gemini/Naver 파이프라인에 태운 뒤 DynamoDB에 저장.
+
+    EventBridge Scheduler가 1시간마다 호출할 endpoint.
+    """
+    request = payload or CollectTikTokRequest()
+    results_per_page = request.limit or request.results_per_page
+    try:
+        raw_posts = collect_tiktok_posts(
+            hashtags=request.hashtags,
+            results_per_page=results_per_page,
+            proxy_country_code=request.proxy_country_code,
+        )
+    except ApifyConfigurationError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Apify 호출 실패: {exc}") from exc
+
+    repository: TrendSignalRepository | None = None
+    if request.save_to_dynamodb:
+        try:
+            repository = TrendSignalRepository()
+        except TrendSignalRepositoryError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"DynamoDB 초기화 실패: {exc}") from exc
+
+    collected_at = _utc_now_iso()
+    item_results: list[CollectTikTokItemResult] = []
+    processed = 0
+    saved = 0
+
+    for raw_post in raw_posts:
+        signal_id: str | None = None
+        post_id: str | None = None
+        try:
+            normalized_raw = normalize_apify_tiktok_post(raw_post)
+            preprocessed = preprocess_payload(normalized_raw, skip_ads=request.skip_ads)
+            post_id = preprocessed.normalized.post_id
+            pipeline_result = run_pipeline(preprocessed)
+            processed += 1
+
+            signal_item = _build_trend_signal_item(
+                preprocessed=preprocessed,
+                pipeline_result=pipeline_result,
+                collected_at=collected_at,
+            )
+            signal_id = signal_item["signal_id"]
+            if repository:
+                repository.save_trend_signal(signal_item)
+                saved += 1
+
+            item_results.append(
+                CollectTikTokItemResult(
+                    post_id=post_id,
+                    status="saved" if repository else "processed",
+                    signal_id=signal_id,
+                )
+            )
+        except Exception as exc:
+            item_results.append(
+                CollectTikTokItemResult(
+                    post_id=post_id,
+                    status="failed",
+                    error=str(exc),
+                    signal_id=signal_id,
+                )
+            )
+
+    failed = sum(1 for item in item_results if item.status == "failed")
+    return CollectTikTokResponse(
+        requested=results_per_page,
+        collected=len(raw_posts),
+        processed=processed,
+        saved=saved,
+        failed=failed,
+        items=item_results,
+    )
+
+
 @app.post("/api/process-trend", response_model=ProcessTrendResponse)
 def process_trend(
     payload: dict[str, Any],
@@ -888,6 +1023,53 @@ def process_trend(
     print("🎉 [디버그 3] run_pipeline 성공적으로 탈출! 프론트로 결과를 반환합니다.")
     print("==================================================\n")
     return result
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def _build_trend_signal_item(
+    *,
+    preprocessed: PreprocessResult,
+    pipeline_result: ProcessTrendResponse,
+    collected_at: str,
+) -> dict[str, Any]:
+    trend = preprocessed.normalized
+    signal_id = f"tiktok#{trend.post_id}#{collected_at}"
+    ai_insight = pipeline_result.ai_insight
+
+    return {
+        "signal_id": signal_id,
+        "source": "tiktok",
+        "post_id": trend.post_id,
+        "collected_at": collected_at,
+        "post_created_at": trend.created_at,
+        "text": trend.text,
+        "web_video_url": trend.web_video_url,
+        "author_name": None,
+        "hashtags": trend.hashtag_names,
+        "metrics": {
+            "views": trend.views,
+            "likes": trend.likes,
+            "comments": trend.comments,
+            "shares": trend.shares,
+            "collect_count": trend.collect_count,
+            "engagement_rate": pipeline_result.features.engagement_rate,
+            "collect_rate": pipeline_result.features.collect_rate,
+            "comment_ratio": pipeline_result.features.comment_ratio,
+            "z_score": pipeline_result.trend_analysis.z_score,
+        },
+        "ai_insight": ai_insight.model_dump(),
+        "early_signal_label": ai_insight.early_signal_label,
+        "confidence": ai_insight.confidence,
+        "product_category": ai_insight.product_category,
+        "search_keyword_ko": ai_insight.search_keyword_ko,
+        "sourcing": pipeline_result.sourcing.model_dump(),
+        "listing": pipeline_result.listing.model_dump(),
+        "pipeline_status": "completed",
+        "created_by": "hourly_collector",
+    }
 
 
 def _to_dashboard_item(product: dict[str, Any]) -> DashboardItem:
