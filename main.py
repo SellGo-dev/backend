@@ -58,8 +58,12 @@ app.add_middleware(
 # ---------------------------------------------------------------------------
 
 KRW_TO_VND = 18.5
-DEFAULT_SHIPPING_FEE_VND = 35_000
-DEFAULT_SHOPEE_FEE_RATE = 0.08
+DEFAULT_INTERNATIONAL_SHIPPING_FEE_VND = 60_000
+DEFAULT_LOCAL_HANDLING_FEE_VND = 15_000
+DEFAULT_SHIPPING_FEE_VND = DEFAULT_INTERNATIONAL_SHIPPING_FEE_VND + DEFAULT_LOCAL_HANDLING_FEE_VND
+DEFAULT_IMPORT_DUTY_RATE = 0.10
+DEFAULT_VAT_RATE = 0.10
+DEFAULT_SHOPEE_FEE_RATE = 0.15
 DEFAULT_TARGET_MARGIN_RATE = 0.25
 GEMINI_MODEL_NAME = "gemini-2.5-flash"
 DEFAULT_PRODUCT_IMAGE_URL = "https://placehold.co/400x400?text=K-Beauty"
@@ -216,7 +220,15 @@ class MarginResult(BaseModel):
     purchase_price_krw: int
     purchase_price_vnd: int
     shipping_fee_vnd: int
+    international_shipping_fee_vnd: int
+    local_handling_fee_vnd: int
+    import_duty_rate: float
+    import_duty_vnd: int
+    vat_rate: float
+    vat_vnd: int
+    landed_cost_vnd: int
     shopee_fee_rate: float
+    shopee_fee_vnd: int
     target_margin_rate: float
     recommended_price_vnd: int
     expected_profit_vnd: int
@@ -1177,7 +1189,11 @@ def get_recommendations(
 def get_product_detail(
     product_id: str,
     purchase_price_krw: int | None = Query(default=None, ge=100),
-    shipping_fee_vnd: int = Query(default=DEFAULT_SHIPPING_FEE_VND, ge=0),
+    shipping_fee_vnd: int | None = Query(default=None, ge=0, description="총 물류/처리비. 지정하면 국제배송비+현지처리비 대신 사용"),
+    international_shipping_fee_vnd: int = Query(default=DEFAULT_INTERNATIONAL_SHIPPING_FEE_VND, ge=0),
+    local_handling_fee_vnd: int = Query(default=DEFAULT_LOCAL_HANDLING_FEE_VND, ge=0),
+    import_duty_rate: float = Query(default=DEFAULT_IMPORT_DUTY_RATE, ge=0, lt=1),
+    vat_rate: float = Query(default=DEFAULT_VAT_RATE, ge=0, lt=1),
     shopee_fee_rate: float = Query(default=DEFAULT_SHOPEE_FEE_RATE, ge=0, lt=1),
     target_margin_rate: float = Query(default=DEFAULT_TARGET_MARGIN_RATE, ge=0, lt=1),
 ) -> ProductDetailResponse:
@@ -1202,6 +1218,10 @@ def get_product_detail(
         margin=calculate_margin(
             purchase_price_krw=base_price_krw,
             shipping_fee_vnd=shipping_fee_vnd,
+            international_shipping_fee_vnd=international_shipping_fee_vnd,
+            local_handling_fee_vnd=local_handling_fee_vnd,
+            import_duty_rate=import_duty_rate,
+            vat_rate=vat_rate,
             shopee_fee_rate=shopee_fee_rate,
             target_margin_rate=target_margin_rate,
         ),
@@ -1234,7 +1254,11 @@ def create_listing(payload: ListingGenerateRequest) -> ListingGenerateResponse:
         listing=listing,
         margin=calculate_margin(
             purchase_price_krw=payload.source_price_krw,
-            shipping_fee_vnd=DEFAULT_SHIPPING_FEE_VND,
+            shipping_fee_vnd=None,
+            international_shipping_fee_vnd=DEFAULT_INTERNATIONAL_SHIPPING_FEE_VND,
+            local_handling_fee_vnd=DEFAULT_LOCAL_HANDLING_FEE_VND,
+            import_duty_rate=DEFAULT_IMPORT_DUTY_RATE,
+            vat_rate=DEFAULT_VAT_RATE,
             shopee_fee_rate=DEFAULT_SHOPEE_FEE_RATE,
             target_margin_rate=DEFAULT_TARGET_MARGIN_RATE,
         ),
@@ -1958,7 +1982,11 @@ def _build_recommendation_reason(
 
 def calculate_margin(
     purchase_price_krw: int,
-    shipping_fee_vnd: int,
+    shipping_fee_vnd: int | None,
+    international_shipping_fee_vnd: int,
+    local_handling_fee_vnd: int,
+    import_duty_rate: float,
+    vat_rate: float,
     shopee_fee_rate: float,
     target_margin_rate: float,
 ) -> MarginResult:
@@ -1970,15 +1998,38 @@ def calculate_margin(
         )
 
     purchase_price_vnd = int(purchase_price_krw * KRW_TO_VND)
-    recommended_price_vnd = int((purchase_price_vnd + shipping_fee_vnd) / denominator)
+    effective_shipping_fee_vnd = (
+        shipping_fee_vnd
+        if shipping_fee_vnd is not None
+        else international_shipping_fee_vnd + local_handling_fee_vnd
+    )
+
+    if shipping_fee_vnd is not None:
+        international_shipping_fee_vnd = shipping_fee_vnd
+        local_handling_fee_vnd = 0
+
+    customs_base_vnd = purchase_price_vnd + international_shipping_fee_vnd
+    import_duty_vnd = int(customs_base_vnd * import_duty_rate)
+    vat_vnd = int((customs_base_vnd + import_duty_vnd) * vat_rate)
+    landed_cost_vnd = purchase_price_vnd + effective_shipping_fee_vnd + import_duty_vnd + vat_vnd
+
+    recommended_price_vnd = int(landed_cost_vnd / denominator)
     shopee_fee_vnd = int(recommended_price_vnd * shopee_fee_rate)
-    expected_profit_vnd = recommended_price_vnd - purchase_price_vnd - shipping_fee_vnd - shopee_fee_vnd
+    expected_profit_vnd = recommended_price_vnd - landed_cost_vnd - shopee_fee_vnd
 
     return MarginResult(
         purchase_price_krw=purchase_price_krw,
         purchase_price_vnd=purchase_price_vnd,
-        shipping_fee_vnd=shipping_fee_vnd,
+        shipping_fee_vnd=effective_shipping_fee_vnd,
+        international_shipping_fee_vnd=international_shipping_fee_vnd,
+        local_handling_fee_vnd=local_handling_fee_vnd,
+        import_duty_rate=import_duty_rate,
+        import_duty_vnd=import_duty_vnd,
+        vat_rate=vat_rate,
+        vat_vnd=vat_vnd,
+        landed_cost_vnd=landed_cost_vnd,
         shopee_fee_rate=shopee_fee_rate,
+        shopee_fee_vnd=shopee_fee_vnd,
         target_margin_rate=target_margin_rate,
         recommended_price_vnd=recommended_price_vnd,
         expected_profit_vnd=expected_profit_vnd,
