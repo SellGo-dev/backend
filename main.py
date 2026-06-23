@@ -62,6 +62,7 @@ DEFAULT_SHIPPING_FEE_VND = 35_000
 DEFAULT_SHOPEE_FEE_RATE = 0.08
 DEFAULT_TARGET_MARGIN_RATE = 0.25
 GEMINI_MODEL_NAME = "gemini-2.5-flash"
+DEFAULT_PRODUCT_IMAGE_URL = "https://placehold.co/400x400?text=K-Beauty"
 
 MVP_PRODUCTS: list[dict[str, Any]] = [
     {
@@ -706,7 +707,7 @@ def fetch_naver_shopping_products(keyword: str) -> dict[str, Any]:
         "product_name": f"[Mock] {keyword} 프리미엄",
         "lowest_price_krw": 12000,
         "link": "https://shopping.naver.com/mock/product",
-        "image_url": "https://placehold.co/400x400?text=K-Beauty",
+        "image_url": DEFAULT_PRODUCT_IMAGE_URL,
         "source": "naver_shopping_mock",
         "quality": {
             "score": 0,
@@ -1258,7 +1259,7 @@ def get_live_trends(limit: int = Query(default=20, ge=1, le=100)) -> dict[str, A
 
 
 @app.get("/api/trends/cards", response_model=TrendCardsResponse)
-def get_trend_cards(limit: int = Query(default=20, ge=1, le=100)) -> TrendCardsResponse:
+def get_trend_cards(limit: int = Query(default=100, ge=1, le=100)) -> TrendCardsResponse:
     """프론트 추천 카드용으로 DynamoDB trend signal을 평탄화해서 반환."""
     try:
         repository = TrendSignalRepository()
@@ -1268,7 +1269,7 @@ def get_trend_cards(limit: int = Query(default=20, ge=1, le=100)) -> TrendCardsR
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"DynamoDB 조회 실패: {exc}") from exc
 
-    cards = [_to_trend_card(item) for item in items]
+    cards = _dedupe_trend_cards([_to_trend_card(item) for item in items])
     return TrendCardsResponse(
         source="dynamodb",
         count=len(cards),
@@ -1592,7 +1593,7 @@ def _to_trend_card(item: dict[str, Any]) -> TrendCard:
     return TrendCard(
         company_name=company_name,
         product_name=product_name,
-        image_url=_safe_str(sourcing.get("image_url")) or None,
+        image_url=_safe_str(sourcing.get("image_url")) or DEFAULT_PRODUCT_IMAGE_URL,
         company_name_en=company_name,
         product_name_en=product_name,
         description=description,
@@ -1602,6 +1603,24 @@ def _to_trend_card(item: dict[str, Any]) -> TrendCard:
         product_link=_safe_str(sourcing.get("link")) or None,
         trend_label=_safe_str(item.get("early_signal_label")) or _safe_str(ai_insight.get("early_signal_label")) or None,
     )
+
+
+def _dedupe_trend_cards(cards: list[TrendCard]) -> list[TrendCard]:
+    seen: set[str] = set()
+    deduped: list[TrendCard] = []
+
+    for card in cards:
+        key = _normalize_dedupe_key(card.product_name) or card.source_item_id
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(card)
+
+    return deduped
+
+
+def _normalize_dedupe_key(value: str) -> str:
+    return re.sub(r"\s+", " ", (value or "").strip().lower())
 
 
 def _extract_company_name(product_name: str) -> str:
