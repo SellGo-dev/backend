@@ -172,6 +172,7 @@ class SourcingResult(BaseModel):
     product_name: str
     lowest_price_krw: int
     link: str
+    image_url: str | None = None
     source: str
     quality: dict[str, Any] | None = None
 
@@ -667,6 +668,7 @@ def fetch_naver_shopping_products(keyword: str) -> dict[str, Any]:
                     "product_name": _strip_html(best.get("title", keyword)),
                     "lowest_price_krw": _safe_price(best),
                     "link": best.get("link", ""),
+                    "image_url": best.get("image") or "",
                     "source": "naver_shopping",
                     "quality": quality,
                 }
@@ -678,6 +680,7 @@ def fetch_naver_shopping_products(keyword: str) -> dict[str, Any]:
         "product_name": f"[Mock] {keyword} 프리미엄",
         "lowest_price_krw": 12000,
         "link": "https://shopping.naver.com/mock/product",
+        "image_url": "https://placehold.co/400x400?text=K-Beauty",
         "source": "naver_shopping_mock",
         "quality": {
             "score": 0,
@@ -809,6 +812,7 @@ def run_sourcing_module(trend: NormalizedTrend, keyword_override: str | None = N
         product_name=raw["product_name"],
         lowest_price_krw=raw["lowest_price_krw"],
         link=raw["link"],
+        image_url=raw.get("image_url"),
         source=raw["source"],
         quality=raw.get("quality"),
     )
