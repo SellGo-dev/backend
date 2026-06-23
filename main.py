@@ -309,6 +309,7 @@ class TrendCardsResponse(BaseModel):
     source: str
     count: int
     cards: list[TrendCard]
+    personalization: dict[str, Any] | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -1259,8 +1260,44 @@ def get_live_trends(limit: int = Query(default=20, ge=1, le=100)) -> dict[str, A
 
 
 @app.get("/api/trends/cards", response_model=TrendCardsResponse)
-def get_trend_cards(limit: int = Query(default=100, ge=1, le=100)) -> TrendCardsResponse:
-    """프론트 추천 카드용으로 DynamoDB trend signal을 평탄화해서 반환."""
+def get_trend_cards(
+    limit: int = Query(default=100, ge=1, le=100),
+    category: str | None = Query(default=None, description="온보딩 관심 카테고리: skincare | makeup | hair_body"),
+    budget: str | None = Query(default=None, description="온보딩 예산: low | mid | high"),
+    experience: str | None = Query(default=None, description="온보딩 판매 경험: beginner | intermediate | expert"),
+) -> TrendCardsResponse:
+    """프론트 추천 카드용으로 DynamoDB trend signal을 평탄화하고, 온보딩 값이 있으면 개인화 정렬."""
+    return _build_trend_cards_response(
+        limit=limit,
+        category=category,
+        budget=budget,
+        experience=experience,
+    )
+
+
+@app.get("/api/trends/personalized-cards", response_model=TrendCardsResponse)
+def get_personalized_trend_cards(
+    limit: int = Query(default=100, ge=1, le=100),
+    category: str | None = Query(default=None, description="온보딩 관심 카테고리: skincare | makeup | hair_body"),
+    budget: str | None = Query(default=None, description="온보딩 예산: low | mid | high"),
+    experience: str | None = Query(default=None, description="온보딩 판매 경험: beginner | intermediate | expert"),
+) -> TrendCardsResponse:
+    """온보딩 27개 페르소나를 반영한 추천 카드 목록."""
+    return _build_trend_cards_response(
+        limit=limit,
+        category=category,
+        budget=budget,
+        experience=experience,
+    )
+
+
+def _build_trend_cards_response(
+    *,
+    limit: int,
+    category: str | None,
+    budget: str | None,
+    experience: str | None,
+) -> TrendCardsResponse:
     try:
         repository = TrendSignalRepository()
         items = repository.get_latest_trend_signals(limit=limit)
@@ -1269,11 +1306,33 @@ def get_trend_cards(limit: int = Query(default=100, ge=1, le=100)) -> TrendCards
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"DynamoDB 조회 실패: {exc}") from exc
 
+    category_key = _normalize_persona_category(category)
+    budget_key = _normalize_persona_budget(budget)
+    experience_key = _normalize_persona_experience(experience)
+
+    if category_key or budget_key or experience_key:
+        items = sorted(
+            items,
+            key=lambda item: _personalized_item_score(
+                item,
+                category=category_key,
+                budget=budget_key,
+                experience=experience_key,
+            ),
+            reverse=True,
+        )
+
     cards = _dedupe_trend_cards([_to_trend_card(item) for item in items])
     return TrendCardsResponse(
         source="dynamodb",
         count=len(cards),
         cards=cards,
+        personalization={
+            "category": category_key,
+            "budget": budget_key,
+            "experience": experience_key,
+            "active": bool(category_key or budget_key or experience_key),
+        },
     )
 
 
@@ -1617,6 +1676,177 @@ def _dedupe_trend_cards(cards: list[TrendCard]) -> list[TrendCard]:
         deduped.append(card)
 
     return deduped
+
+
+def _normalize_persona_category(category: str | None) -> str | None:
+    if not category:
+        return None
+
+    value = category.strip().lower()
+    category_map = {
+        "skincare": "skincare",
+        "skin_care": "skincare",
+        "기초스킨케어": "skincare",
+        "스킨케어": "skincare",
+        "makeup": "makeup",
+        "메이크업": "makeup",
+        "hair_body": "hair_body",
+        "hairbody": "hair_body",
+        "hair-body": "hair_body",
+        "헤어바디": "hair_body",
+        "헤어·바디": "hair_body",
+        "헤어 바디": "hair_body",
+    }
+    return category_map.get(value)
+
+
+def _normalize_persona_budget(budget: str | None) -> str | None:
+    if not budget:
+        return None
+
+    value = budget.strip().lower()
+    budget_map = {
+        "low": "low",
+        "under_300k": "low",
+        "30만원 미만": "low",
+        "~30": "low",
+        "mid": "mid",
+        "under_1m": "mid",
+        "30~100만원": "mid",
+        "30~100": "mid",
+        "high": "high",
+        "over_1m": "high",
+        "100만원 이상": "high",
+        "100~": "high",
+    }
+    return budget_map.get(value)
+
+
+def _normalize_persona_experience(experience: str | None) -> str | None:
+    if not experience:
+        return None
+
+    value = experience.strip().lower()
+    experience_map = {
+        "beginner": "beginner",
+        "초보": "beginner",
+        "입문": "beginner",
+        "입문 단계": "beginner",
+        "intermediate": "intermediate",
+        "국내 판매 경험": "intermediate",
+        "국내 판매 경험이 있음": "intermediate",
+        "expert": "expert",
+        "해외 판매 경험": "expert",
+        "해외 판매 경험도 있음": "expert",
+    }
+    return experience_map.get(value)
+
+
+def _personalized_item_score(
+    item: dict[str, Any],
+    *,
+    category: str | None,
+    budget: str | None,
+    experience: str | None,
+) -> float:
+    ai_insight = item.get("ai_insight") if isinstance(item.get("ai_insight"), dict) else {}
+    sourcing = item.get("sourcing") if isinstance(item.get("sourcing"), dict) else {}
+
+    score = _card_score(item) + (_card_growth_rate(item) * 0.2)
+    score += _persona_category_bonus(ai_insight, item, category)
+    score += _persona_budget_bonus(sourcing, budget)
+    score += _persona_experience_bonus(item, sourcing, experience)
+    return score
+
+
+def _persona_category_bonus(ai_insight: dict[str, Any], item: dict[str, Any], category: str | None) -> float:
+    if not category:
+        return 0.0
+
+    item_category = (
+        _normalize_persona_category(_safe_str(ai_insight.get("product_category")))
+        or _normalize_persona_category(_safe_str(item.get("product_category")))
+    )
+    if item_category == category:
+        return 40.0
+    if item_category:
+        return -25.0
+    return 0.0
+
+
+def _persona_budget_bonus(sourcing: dict[str, Any], budget: str | None) -> float:
+    if not budget:
+        return 0.0
+
+    price = _safe_float(sourcing.get("lowest_price_krw"), default=0.0)
+    if price <= 0:
+        return 0.0
+
+    if budget == "low":
+        if price <= 15_000:
+            return 30.0
+        if price <= 30_000:
+            return 10.0
+        return -20.0
+
+    if budget == "mid":
+        if 10_000 <= price <= 50_000:
+            return 25.0
+        if price < 10_000:
+            return -5.0
+        return -10.0
+
+    if budget == "high":
+        if price >= 15_000:
+            return 10.0
+        return -5.0
+
+    return 0.0
+
+
+def _persona_experience_bonus(item: dict[str, Any], sourcing: dict[str, Any], experience: str | None) -> float:
+    if not experience:
+        return 0.0
+
+    price = _safe_float(sourcing.get("lowest_price_krw"), default=0.0)
+    confidence = _safe_float(item.get("confidence"), default=0.0)
+    label = (_safe_str(item.get("early_signal_label")) or "").upper()
+    has_image = bool(_safe_str(sourcing.get("image_url")))
+    cluster_size = _safe_float(item.get("cluster_size"), default=1.0)
+
+    if experience == "beginner":
+        bonus = 0.0
+        if 0 < price <= 30_000:
+            bonus += 15.0
+        if confidence >= 0.6:
+            bonus += 8.0
+        if label == "WATCH":
+            bonus += 6.0
+        if has_image:
+            bonus += 4.0
+        return bonus
+
+    if experience == "intermediate":
+        bonus = 8.0
+        if 10_000 <= price <= 60_000:
+            bonus += 10.0
+        if confidence >= 0.65:
+            bonus += 8.0
+        if label in {"WATCH", "EARLY_SIGNAL"}:
+            bonus += 8.0
+        return bonus
+
+    if experience == "expert":
+        bonus = 10.0
+        if label == "EARLY_SIGNAL":
+            bonus += 25.0
+        if cluster_size > 1:
+            bonus += min(cluster_size, 5.0) * 4.0
+        if confidence >= 0.7:
+            bonus += 8.0
+        return bonus
+
+    return 0.0
 
 
 def _normalize_dedupe_key(value: str) -> str:
