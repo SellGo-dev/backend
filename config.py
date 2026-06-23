@@ -24,6 +24,9 @@ class Settings:
     naver_client_id: str | None
     naver_client_secret: str | None
     gemini_api_key: str | None
+    openai_api_key: str | None
+    openai_trend_model: str
+    openai_reasoning_effort: str
     apify_api_token: str | None
     apify_tiktok_actor_id: str
     aws_region: str
@@ -33,6 +36,9 @@ class Settings:
         self.naver_client_id = _clean(os.getenv("NAVER_CLIENT_ID"))
         self.naver_client_secret = _clean(os.getenv("NAVER_CLIENT_SECRET"))
         self.gemini_api_key = _clean(os.getenv("GEMINI_API_KEY"))
+        self.openai_api_key = _clean(os.getenv("OPENAI_API_KEY"))
+        self.openai_trend_model = _clean(os.getenv("OPENAI_TREND_MODEL")) or "gpt-5.5"
+        self.openai_reasoning_effort = _clean(os.getenv("OPENAI_REASONING_EFFORT")) or "high"
         self.apify_api_token = _clean(os.getenv("APIFY_API_TOKEN"))
         self.apify_tiktok_actor_id = _clean(os.getenv("APIFY_TIKTOK_ACTOR_ID")) or "clockworks/tiktok-scraper"
         self.aws_region = _clean(os.getenv("AWS_REGION")) or "ap-northeast-2"
@@ -45,6 +51,10 @@ class Settings:
     @property
     def gemini_configured(self) -> bool:
         return bool(self.gemini_api_key)
+
+    @property
+    def openai_configured(self) -> bool:
+        return bool(self.openai_api_key)
 
     @property
     def apify_configured(self) -> bool:

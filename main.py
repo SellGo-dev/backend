@@ -312,6 +312,13 @@ Analyze this TikTok beauty post and extract the hidden cosmetic trend behind the
 Your job is NOT to summarize the post literally.
 Infer what kind of cosmetic product or beauty need a K-beauty seller could source.
 
+The field "search_keyword_ko" is used directly in Naver Shopping.
+It MUST be a concrete purchasable Korean cosmetic product keyword, not a broad trend phrase.
+Good examples: "세라마이드 장벽 크림", "저자극 수분 젤크림", "약산성 클렌징폼", "히알루론산 앰플", "진정 토너 패드", "톤업 선크림", "립 틴트".
+Bad examples: "한국 화장품", "스킨케어", "인생템", "추천템", "뷰티템", "K뷰티", "데일리 스킨케어".
+Do NOT suggest keywords that are likely to return samples, tester campaigns, classes, accessories, tools, pouches, cases, wristbands, chalk, holders, or non-cosmetic goods.
+Prefer complete retail products suitable for resale on Shopee Vietnam.
+
 Raw post:
 - Text: {text}
 - Hashtags: {hashtags}
@@ -344,6 +351,11 @@ Return ONLY valid JSON with this exact shape:
 
 def analyze_trend_with_ai(trend: NormalizedTrend, features: TrendFeatures) -> AITrendInsight:
     settings = get_settings()
+    if settings.openai_configured:
+        insight = _generate_trend_insight_with_openai(trend, features)
+        if insight:
+            return insight
+
     if settings.gemini_configured:
         insight = _generate_trend_insight_with_gemini(trend, features)
         if insight:
@@ -352,45 +364,69 @@ def analyze_trend_with_ai(trend: NormalizedTrend, features: TrendFeatures) -> AI
     return _fallback_trend_insight(trend, features)
 
 
+def _build_trend_insight_prompt(trend: NormalizedTrend, features: TrendFeatures) -> str:
+    return TREND_INSIGHT_PROMPT_TEMPLATE.format(
+        text=trend.text[:1000],
+        hashtags=", ".join(trend.hashtag_names),
+        search_hashtag=trend.search_hashtag or "",
+        text_language=trend.text_language or "",
+        views=trend.views,
+        likes=trend.likes,
+        comments=trend.comments,
+        shares=trend.shares,
+        collect_count=trend.collect_count,
+        author_fans=trend.author_fans or "",
+        is_ad=trend.is_ad,
+        engagement_rate=features.engagement_rate,
+        collect_rate=features.collect_rate,
+        comment_ratio=features.comment_ratio,
+    )
+
+
+def _generate_trend_insight_with_openai(
+    trend: NormalizedTrend,
+    features: TrendFeatures,
+) -> AITrendInsight | None:
+    try:
+        text = _generate_openai_text(_build_trend_insight_prompt(trend, features))
+        data = _parse_json_object(text)
+        if not data:
+            return None
+
+        return _trend_insight_from_dict(data, generation_mode="openai")
+    except Exception as exc:
+        print(f"❌ [OpenAI Trend Insight] 호출 실패: {exc}")
+        return None
+
+
 def _generate_trend_insight_with_gemini(
     trend: NormalizedTrend,
     features: TrendFeatures,
 ) -> AITrendInsight | None:
     try:
-        prompt = TREND_INSIGHT_PROMPT_TEMPLATE.format(
-            text=trend.text[:1000],
-            hashtags=", ".join(trend.hashtag_names),
-            search_hashtag=trend.search_hashtag or "",
-            text_language=trend.text_language or "",
-            views=trend.views,
-            likes=trend.likes,
-            comments=trend.comments,
-            shares=trend.shares,
-            collect_count=trend.collect_count,
-            author_fans=trend.author_fans or "",
-            is_ad=trend.is_ad,
-            engagement_rate=features.engagement_rate,
-            collect_rate=features.collect_rate,
-            comment_ratio=features.comment_ratio,
-        )
-        text = _generate_gemini_text(prompt)
+        text = _generate_gemini_text(_build_trend_insight_prompt(trend, features))
         data = _parse_json_object(text)
         if not data:
             return None
 
-        return AITrendInsight(
-            hidden_cosmetic_trend=str(data.get("hidden_cosmetic_trend") or "K-beauty interest"),
-            product_category=str(data.get("product_category") or "other"),
-            search_keyword_ko=str(data.get("search_keyword_ko") or "한국 화장품"),
-            vietnamese_trend_keywords=_string_list(data.get("vietnamese_trend_keywords")),
-            evidence_signals=_string_list(data.get("evidence_signals")),
-            early_signal_label=str(data.get("early_signal_label") or "WATCH"),
-            confidence=_bounded_float(data.get("confidence"), default=0.5),
-            insight_summary_ko=str(data.get("insight_summary_ko") or "AI가 트렌드 가능성을 감지했습니다."),
-            generation_mode="gemini",
-        )
-    except Exception:
+        return _trend_insight_from_dict(data, generation_mode="gemini")
+    except Exception as exc:
+        print(f"❌ [Gemini Trend Insight] 호출 실패: {exc}")
         return None
+
+
+def _trend_insight_from_dict(data: dict[str, Any], *, generation_mode: str) -> AITrendInsight:
+    return AITrendInsight(
+        hidden_cosmetic_trend=str(data.get("hidden_cosmetic_trend") or "K-beauty interest"),
+        product_category=str(data.get("product_category") or "other"),
+        search_keyword_ko=str(data.get("search_keyword_ko") or "한국 화장품"),
+        vietnamese_trend_keywords=_string_list(data.get("vietnamese_trend_keywords")),
+        evidence_signals=_string_list(data.get("evidence_signals")),
+        early_signal_label=str(data.get("early_signal_label") or "WATCH"),
+        confidence=_bounded_float(data.get("confidence"), default=0.5),
+        insight_summary_ko=str(data.get("insight_summary_ko") or "AI가 트렌드 가능성을 감지했습니다."),
+        generation_mode=generation_mode,
+    )
 
 
 def _fallback_trend_insight(trend: NormalizedTrend, features: TrendFeatures) -> AITrendInsight:
@@ -456,12 +492,97 @@ def _fallback_trend_insight(trend: NormalizedTrend, features: TrendFeatures) -> 
 # ---------------------------------------------------------------------------
 
 NAVER_SHOPPING_SEARCH_URL = "https://openapi.naver.com/v1/search/shop.json"
+NAVER_MIN_VALID_PRICE_KRW = 3_000
+
+NAVER_EXCLUDED_TITLE_KEYWORDS = [
+    "체험단",
+    "샘플",
+    "샘플러",
+    "테스터",
+    "증정",
+    "사은품",
+    "랜덤",
+    "예약",
+    "예약상품",
+    "클래스",
+    "강의",
+    "수업",
+    "시향",
+    "손목밴드",
+    "헤어밴드",
+    "분필",
+    "초크",
+    "홀더",
+    "도구",
+    "공병",
+    "용기",
+    "케이스",
+    "파우치",
+    "거울",
+    "브러쉬",
+    "스파츌라",
+    "괄사",
+    "마사지기",
+    "속눈썹",
+    "네일팁",
+    "스티커",
+    "1매",
+    "1개입",
+    "5g",
+    "1g",
+    "2ml",
+    "5ml",
+]
+
+NAVER_COSMETIC_TITLE_KEYWORDS = [
+    "크림",
+    "세럼",
+    "앰플",
+    "토너",
+    "로션",
+    "에멀전",
+    "에센스",
+    "젤크림",
+    "클렌징",
+    "클렌저",
+    "폼",
+    "선크림",
+    "선블록",
+    "마스크팩",
+    "팩",
+    "패드",
+    "립",
+    "틴트",
+    "쿠션",
+    "파운데이션",
+    "비비",
+    "컨실러",
+    "파우더",
+    "블러셔",
+    "토너패드",
+    "수분",
+    "진정",
+    "장벽",
+    "세라마이드",
+    "히알루론산",
+    "시카",
+    "판테놀",
+    "레티놀",
+    "나이아신아마이드",
+    "비타민",
+    "콜라겐",
+]
+
+NAVER_PRICE_BONUS_MIN_KRW = 5_000
+NAVER_PRICE_BONUS_MAX_KRW = 60_000
 
 # 크롤 해시태그 → 한국어 쇼핑 검색어 (Gemini 미사용 시 fallback)
 HASHTAG_KEYWORD_FALLBACK: dict[str, str] = {
-    "myphamhan": "한국 화장품",
-    "goclamdep": "뷰티",
-    "skincare": "스킨케어",
+    "myphamhan": "저자극 수분크림",
+    "myphamhanquoc": "저자극 수분크림",
+    "goclamdep": "진정 토너 패드",
+    "skincare": "세라마이드 장벽 크림",
+    "kbeauty": "세라마이드 장벽 크림",
 }
 
 
@@ -484,10 +605,20 @@ def extract_product_keyword(trend: NormalizedTrend) -> str:
         if mapped:
             return mapped
 
-    if re.search(r"mỹ phẩm|my pham|화장품|skincare|serum|k-beauty|kbeauty", trend.text, re.I):
-        return "한국 화장품"
+    if re.search(r"serum|세럼|ampoule|앰플", trend.text, re.I):
+        return "히알루론산 앰플"
+    if re.search(r"cream|kem|크림|barrier|장벽|ceramide|세라마이드", trend.text, re.I):
+        return "세라마이드 장벽 크림"
+    if re.search(r"toner|토너|pad|패드", trend.text, re.I):
+        return "진정 토너 패드"
+    if re.search(r"cleanser|cleansing|클렌징", trend.text, re.I):
+        return "약산성 클렌징폼"
+    if re.search(r"sun|uv|선크림|chong nang|chống nắng", trend.text, re.I):
+        return "톤업 선크림"
+    if re.search(r"mỹ phẩm|my pham|화장품|skincare|k-beauty|kbeauty", trend.text, re.I):
+        return "저자극 수분크림"
 
-    return "한국 화장품"
+    return "저자극 수분크림"
 
 
 def _extract_keyword_with_gemini(trend: NormalizedTrend) -> str | None:
@@ -513,7 +644,7 @@ def fetch_naver_shopping_products(keyword: str) -> dict[str, Any]:
             "X-Naver-Client-Id": settings.naver_client_id,
             "X-Naver-Client-Secret": settings.naver_client_secret,
         }
-        params = {"query": keyword, "display": 10, "sort": "asc"}
+        params = {"query": keyword, "display": 20, "sort": "sim"}
         try:
             response = requests.get(
                 NAVER_SHOPPING_SEARCH_URL,
@@ -525,12 +656,12 @@ def fetch_naver_shopping_products(keyword: str) -> dict[str, Any]:
             data = response.json()
             items = data.get("items") or []
             if items:
-                cheapest = min(items, key=lambda item: int(item.get("lprice", 0) or 0))
+                best = _select_best_naver_product(items, keyword)
                 return {
                     "keyword": keyword,
-                    "product_name": _strip_html(cheapest.get("title", keyword)),
-                    "lowest_price_krw": int(cheapest.get("lprice", 0) or 0),
-                    "link": cheapest.get("link", ""),
+                    "product_name": _strip_html(best.get("title", keyword)),
+                    "lowest_price_krw": _safe_price(best),
+                    "link": best.get("link", ""),
                     "source": "naver_shopping",
                 }
         except requests.RequestException:
@@ -543,6 +674,76 @@ def fetch_naver_shopping_products(keyword: str) -> dict[str, Any]:
         "link": "https://shopping.naver.com/mock/product",
         "source": "naver_shopping_mock",
     }
+
+
+def _select_best_naver_product(items: list[dict[str, Any]], keyword: str) -> dict[str, Any]:
+    valid_items = [item for item in items if _is_valid_cosmetic_product(item, keyword)]
+    candidates = valid_items or items
+    return max(candidates, key=lambda item: _score_naver_product(item, keyword))
+
+
+def _is_valid_cosmetic_product(item: dict[str, Any], keyword: str) -> bool:
+    title = _normalized_title(item)
+    price = _safe_price(item)
+
+    if price < NAVER_MIN_VALID_PRICE_KRW:
+        return False
+    if _contains_any(title, NAVER_EXCLUDED_TITLE_KEYWORDS):
+        return False
+    if not _contains_any(title, NAVER_COSMETIC_TITLE_KEYWORDS):
+        return False
+
+    return True
+
+
+def _score_naver_product(item: dict[str, Any], keyword: str) -> int:
+    title = _normalized_title(item)
+    price = _safe_price(item)
+    score = 0
+
+    if price >= NAVER_MIN_VALID_PRICE_KRW:
+        score += 20
+    else:
+        score -= 80
+
+    if NAVER_PRICE_BONUS_MIN_KRW <= price <= NAVER_PRICE_BONUS_MAX_KRW:
+        score += 15
+
+    cosmetic_hits = sum(1 for word in NAVER_COSMETIC_TITLE_KEYWORDS if word in title)
+    score += min(cosmetic_hits, 5) * 8
+
+    keyword_tokens = _keyword_tokens(keyword)
+    keyword_hits = sum(1 for token in keyword_tokens if token in title)
+    score += keyword_hits * 12
+
+    excluded_hits = sum(1 for word in NAVER_EXCLUDED_TITLE_KEYWORDS if word in title)
+    score -= excluded_hits * 60
+
+    if "세트" in title or "기획" in title:
+        score += 5
+    if "본품" in title or "정품" in title:
+        score += 10
+
+    return score
+
+
+def _keyword_tokens(keyword: str) -> list[str]:
+    return [token.strip().lower() for token in re.split(r"\s+", keyword) if len(token.strip()) >= 2]
+
+
+def _contains_any(text: str, words: list[str]) -> bool:
+    return any(word.lower() in text for word in words)
+
+
+def _normalized_title(item: dict[str, Any]) -> str:
+    return _strip_html(str(item.get("title", ""))).lower()
+
+
+def _safe_price(item: dict[str, Any]) -> int:
+    try:
+        return int(item.get("lprice", 0) or 0)
+    except (TypeError, ValueError):
+        return 0
 
 
 def _strip_html(text: str) -> str:
@@ -572,6 +773,11 @@ VIETNAM_COSMETICS_BANNED_WORDS: list[dict[str, str]] = [
     {"vi": "100%", "ko": "100% (절대적 효과)"},
     {"vi": "tức thì", "ko": "즉각/즉시"},
     {"vi": "thay thế thuốc", "ko": "약 대체"},
+    {"vi": "trị mụn", "ko": "여드름 치료"},
+    {"vi": "trắng bật tông", "ko": "즉각 미백/톤업 과장"},
+    {"vi": "hết nám", "ko": "기미 완전 제거"},
+    {"vi": "xóa nhăn", "ko": "주름 삭제"},
+    {"vi": "hiệu quả vĩnh viễn", "ko": "영구 효과"},
 ]
 
 LISTING_SYSTEM_PROMPT_TEMPLATE = """You are a Vietnamese e-commerce copywriter for cosmetics.
@@ -579,6 +785,15 @@ Write Shopee/TikTok Shop listing copy in natural Vietnamese.
 
 STRICT RULES — never use these regulated phrases:
 {banned_words_block}
+
+Compliance and quality rules:
+- Do not claim medical treatment, guaranteed results, instant transformation, permanent effects, or drug-like efficacy.
+- Use cosmetic-safe language such as "hỗ trợ", "giúp", "mang lại cảm giác", "phù hợp với routine".
+- The copy must match the Korean product name. Do not invent ingredients, brand claims, SPF, clinical results, or skin types unless implied by the product name or trend caption.
+- If the product appears to be skincare, focus on texture, routine fit, hydration, soothing feel, or barrier-care positioning.
+- Title must be under 120 Vietnamese characters.
+- Description must be 120-220 Vietnamese words, natural for Shopee/TikTok Shop, with short readable paragraphs.
+- Hashtags must be 6-10 Vietnamese/social-commerce tags and start with "#".
 
 Product keyword: {keyword}
 Korean product name: {product_name}
@@ -624,6 +839,15 @@ def generate_listing(
     settings = get_settings()
     system_prompt = build_listing_system_prompt(keyword, product_name, price_krw, trend)
 
+    if settings.openai_configured:
+        listing = _generate_listing_with_openai(system_prompt)
+        if listing:
+            combined = f"{listing.title_vi} {listing.description_vi}"
+            violations = contains_banned_words(combined)
+            listing.regulation_check_passed = len(violations) == 0
+            listing.generation_mode = "openai"
+            return listing
+
     if settings.gemini_configured:
         listing = _generate_listing_with_gemini(system_prompt)
         if listing:
@@ -650,24 +874,49 @@ def generate_listing(
     )
 
 
+def _generate_listing_with_openai(system_prompt: str) -> ListingResult | None:
+    try:
+        text = _generate_openai_text(system_prompt)
+        data = _parse_json_object(text)
+        if not data:
+            return None
+        return _listing_from_dict(data, generation_mode="openai")
+    except Exception as exc:
+        print(f"❌ [OpenAI Listing] 호출 실패: {exc}")
+        return None
+
+
 def _generate_listing_with_gemini(system_prompt: str) -> ListingResult | None:
     try:
         text = _generate_gemini_text(system_prompt)
         data = _parse_json_object(text)
         if not data:
             return None
-        hashtags = data.get("hashtags") or []
-        if isinstance(hashtags, list):
-            hashtags = [str(h) for h in hashtags]
-        return ListingResult(
-            title_vi=str(data.get("title_vi", "")),
-            description_vi=str(data.get("description_vi", "")),
-            hashtags=hashtags,
-            regulation_check_passed=True,
-            generation_mode="gemini",
-        )
-    except Exception:
+        return _listing_from_dict(data, generation_mode="gemini")
+    except Exception as exc:
+        print(f"❌ [Gemini Listing] 호출 실패: {exc}")
         return None
+
+
+def _listing_from_dict(data: dict[str, Any], *, generation_mode: str) -> ListingResult:
+    hashtags = data.get("hashtags") or []
+    if isinstance(hashtags, list):
+        hashtags = [str(h) for h in hashtags if str(h).strip()]
+    else:
+        hashtags = []
+
+    normalized_hashtags = [
+        tag if tag.startswith("#") else f"#{tag.lstrip('#')}"
+        for tag in hashtags
+    ]
+
+    return ListingResult(
+        title_vi=str(data.get("title_vi", "")).strip(),
+        description_vi=str(data.get("description_vi", "")).strip(),
+        hashtags=normalized_hashtags[:10],
+        regulation_check_passed=True,
+        generation_mode=generation_mode,
+    )
 
 
 def run_listing_module(sourcing: SourcingResult, trend: NormalizedTrend) -> ListingResult:
@@ -747,6 +996,22 @@ def _generate_gemini_text(prompt: str) -> str:
     return response.text or ""
 
 
+def _generate_openai_text(prompt: str) -> str:
+    from openai import OpenAI
+
+    settings = get_settings()
+    if not settings.openai_api_key:
+        return ""
+
+    client = OpenAI(api_key=settings.openai_api_key)
+    response = client.responses.create(
+        model=settings.openai_trend_model,
+        reasoning={"effort": settings.openai_reasoning_effort},
+        input=prompt,
+    )
+    return getattr(response, "output_text", "") or ""
+
+
 # ---------------------------------------------------------------------------
 # API 엔드포인트
 # ---------------------------------------------------------------------------
@@ -768,6 +1033,9 @@ def health_check() -> dict[str, Any]:
         "status": "ok",
         "naver_configured": settings.naver_configured,
         "gemini_configured": settings.gemini_configured,
+        "openai_configured": settings.openai_configured,
+        "openai_trend_model": settings.openai_trend_model,
+        "openai_reasoning_effort": settings.openai_reasoning_effort,
         "apify_configured": settings.apify_configured,
         "dynamodb_configured": settings.dynamodb_configured,
         "dynamodb_trend_table": settings.dynamodb_trend_table,
