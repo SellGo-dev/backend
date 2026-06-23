@@ -284,6 +284,32 @@ class CollectTikTokResponse(BaseModel):
     items: list[CollectTikTokItemResult]
 
 
+class LiveTrendsResponse(BaseModel):
+    source: str
+    count: int
+    items: list[dict[str, Any]]
+
+
+class TrendCard(BaseModel):
+    company_name: str
+    product_name: str
+    image_url: str | None = None
+    company_name_en: str
+    product_name_en: str
+    description: str
+    growth_rate: float
+    score: float
+    source_item_id: str
+    product_link: str | None = None
+    trend_label: str | None = None
+
+
+class TrendCardsResponse(BaseModel):
+    source: str
+    count: int
+    cards: list[TrendCard]
+
+
 # ---------------------------------------------------------------------------
 # 모듈 1: 트렌드 분석 (Z-Score 보조 점수 + Gemini 인사이트)
 # ---------------------------------------------------------------------------
@@ -1213,7 +1239,7 @@ def create_listing(payload: ListingGenerateRequest) -> ListingGenerateResponse:
     )
 
 
-@app.get("/api/trends/live")
+@app.get("/api/trends/live", response_model=LiveTrendsResponse)
 def get_live_trends(limit: int = Query(default=20, ge=1, le=100)) -> dict[str, Any]:
     """DynamoDB에 저장된 최신 실제 trend signal 목록 조회."""
     try:
@@ -1229,6 +1255,25 @@ def get_live_trends(limit: int = Query(default=20, ge=1, le=100)) -> dict[str, A
         "count": len(items),
         "items": items,
     }
+
+
+@app.get("/api/trends/cards", response_model=TrendCardsResponse)
+def get_trend_cards(limit: int = Query(default=20, ge=1, le=100)) -> TrendCardsResponse:
+    """프론트 추천 카드용으로 DynamoDB trend signal을 평탄화해서 반환."""
+    try:
+        repository = TrendSignalRepository()
+        items = repository.get_latest_trend_signals(limit=limit)
+    except TrendSignalRepositoryError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"DynamoDB 조회 실패: {exc}") from exc
+
+    cards = [_to_trend_card(item) for item in items]
+    return TrendCardsResponse(
+        source="dynamodb",
+        count=len(cards),
+        cards=cards,
+    )
 
 
 @app.post("/api/jobs/collect-tiktok", response_model=CollectTikTokResponse)
@@ -1526,6 +1571,88 @@ def _build_trend_signal_item(
         item["cluster_keywords"] = cluster["cluster_keywords"]
 
     return item
+
+
+def _to_trend_card(item: dict[str, Any]) -> TrendCard:
+    sourcing = item.get("sourcing") if isinstance(item.get("sourcing"), dict) else {}
+    ai_insight = item.get("ai_insight") if isinstance(item.get("ai_insight"), dict) else {}
+
+    product_name = _safe_str(sourcing.get("product_name")) or _safe_str(item.get("search_keyword_ko")) or "추천 상품"
+    company_name = _extract_company_name(product_name)
+    description = (
+        _safe_str(ai_insight.get("insight_summary_ko"))
+        or _safe_str(ai_insight.get("hidden_cosmetic_trend"))
+        or _safe_str(item.get("search_keyword_ko"))
+        or "트렌드 기반 추천 상품입니다."
+    )
+
+    score = _card_score(item)
+    growth_rate = _card_growth_rate(item)
+
+    return TrendCard(
+        company_name=company_name,
+        product_name=product_name,
+        image_url=_safe_str(sourcing.get("image_url")) or None,
+        company_name_en=company_name,
+        product_name_en=product_name,
+        description=description,
+        growth_rate=growth_rate,
+        score=score,
+        source_item_id=_safe_str(item.get("signal_id")) or _safe_str(item.get("post_id")) or "",
+        product_link=_safe_str(sourcing.get("link")) or None,
+        trend_label=_safe_str(item.get("early_signal_label")) or _safe_str(ai_insight.get("early_signal_label")) or None,
+    )
+
+
+def _extract_company_name(product_name: str) -> str:
+    cleaned = re.sub(r"^\[[^\]]+\]\s*", "", product_name).strip()
+    cleaned = re.sub(r"^\([^)]+\)\s*", "", cleaned).strip()
+    tokens = cleaned.split()
+    if not tokens:
+        return "Unknown"
+
+    first = tokens[0].strip()
+    if len(first) <= 1 and len(tokens) > 1:
+        return tokens[1].strip()
+    return first
+
+
+def _card_score(item: dict[str, Any]) -> float:
+    sourcing = item.get("sourcing") if isinstance(item.get("sourcing"), dict) else {}
+    quality = sourcing.get("quality") if isinstance(sourcing.get("quality"), dict) else {}
+    if quality.get("score") is not None:
+        return float(quality.get("score") or 0)
+
+    confidence = item.get("confidence")
+    try:
+        return round(float(confidence) * 100, 2)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _card_growth_rate(item: dict[str, Any]) -> float:
+    metrics = item.get("metrics") if isinstance(item.get("metrics"), dict) else {}
+    collect_rate = _safe_float(metrics.get("collect_rate"))
+    engagement_rate = _safe_float(metrics.get("engagement_rate"))
+    cluster_size = _safe_float(item.get("cluster_size"), default=1.0)
+
+    growth = ((collect_rate * 3.0) + engagement_rate) * 1000
+    if cluster_size > 1:
+        growth *= 1 + min(cluster_size - 1, 5) * 0.1
+    return round(growth, 2)
+
+
+def _safe_str(value: Any) -> str:
+    if value is None:
+        return ""
+    return str(value).strip()
+
+
+def _safe_float(value: Any, *, default: float = 0.0) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
 
 
 def _to_dashboard_item(product: dict[str, Any]) -> DashboardItem:
