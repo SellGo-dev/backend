@@ -173,6 +173,7 @@ class SourcingResult(BaseModel):
     lowest_price_krw: int
     link: str
     source: str
+    quality: dict[str, Any] | None = None
 
 
 class ListingResult(BaseModel):
@@ -268,11 +269,14 @@ class CollectTikTokItemResult(BaseModel):
     status: str
     error: str | None = None
     signal_id: str | None = None
+    cluster_id: str | None = None
+    cluster_size: int | None = None
 
 
 class CollectTikTokResponse(BaseModel):
     requested: int
     collected: int
+    clusters: int = 0
     processed: int
     saved: int
     failed: int
@@ -657,12 +661,14 @@ def fetch_naver_shopping_products(keyword: str) -> dict[str, Any]:
             items = data.get("items") or []
             if items:
                 best = _select_best_naver_product(items, keyword)
+                quality = _build_naver_sourcing_quality(items, best, keyword)
                 return {
                     "keyword": keyword,
                     "product_name": _strip_html(best.get("title", keyword)),
                     "lowest_price_krw": _safe_price(best),
                     "link": best.get("link", ""),
                     "source": "naver_shopping",
+                    "quality": quality,
                 }
         except requests.RequestException:
             pass
@@ -673,6 +679,13 @@ def fetch_naver_shopping_products(keyword: str) -> dict[str, Any]:
         "lowest_price_krw": 12000,
         "link": "https://shopping.naver.com/mock/product",
         "source": "naver_shopping_mock",
+        "quality": {
+            "score": 0,
+            "candidate_count": 0,
+            "valid_candidate_count": 0,
+            "filtered_out_count": 0,
+            "selected_reason": "Naver API unavailable; returned mock sourcing result.",
+        },
     }
 
 
@@ -680,6 +693,44 @@ def _select_best_naver_product(items: list[dict[str, Any]], keyword: str) -> dic
     valid_items = [item for item in items if _is_valid_cosmetic_product(item, keyword)]
     candidates = valid_items or items
     return max(candidates, key=lambda item: _score_naver_product(item, keyword))
+
+
+def _build_naver_sourcing_quality(
+    items: list[dict[str, Any]],
+    selected: dict[str, Any],
+    keyword: str,
+) -> dict[str, Any]:
+    valid_items = [item for item in items if _is_valid_cosmetic_product(item, keyword)]
+    selected_title = _strip_html(str(selected.get("title", "")))
+    return {
+        "score": _score_naver_product(selected, keyword),
+        "candidate_count": len(items),
+        "valid_candidate_count": len(valid_items),
+        "filtered_out_count": max(0, len(items) - len(valid_items)),
+        "selected_reason": _build_naver_selected_reason(selected, keyword),
+        "selected_title": selected_title,
+    }
+
+
+def _build_naver_selected_reason(item: dict[str, Any], keyword: str) -> str:
+    title = _normalized_title(item)
+    price = _safe_price(item)
+    reasons: list[str] = []
+
+    if price >= NAVER_MIN_VALID_PRICE_KRW:
+        reasons.append("valid price")
+    if NAVER_PRICE_BONUS_MIN_KRW <= price <= NAVER_PRICE_BONUS_MAX_KRW:
+        reasons.append("normal resale price range")
+    if _contains_any(title, NAVER_COSMETIC_TITLE_KEYWORDS):
+        reasons.append("cosmetic title keyword")
+    if any(token in title for token in _keyword_tokens(keyword)):
+        reasons.append("matched search keyword")
+    if "본품" in title or "정품" in title:
+        reasons.append("retail product signal")
+    if not reasons:
+        reasons.append("highest available score")
+
+    return ", ".join(reasons)
 
 
 def _is_valid_cosmetic_product(item: dict[str, Any], keyword: str) -> bool:
@@ -759,6 +810,7 @@ def run_sourcing_module(trend: NormalizedTrend, keyword_override: str | None = N
         lowest_price_krw=raw["lowest_price_krw"],
         link=raw["link"],
         source=raw["source"],
+        quality=raw.get("quality"),
     )
 
 
@@ -1208,21 +1260,35 @@ def collect_tiktok_job(payload: CollectTikTokRequest | None = Body(default=None)
     item_results: list[CollectTikTokItemResult] = []
     processed = 0
     saved = 0
+    preprocessed_posts: list[PreprocessResult] = []
 
     for raw_post in raw_posts:
-        signal_id: str | None = None
-        post_id: str | None = None
         try:
             normalized_raw = normalize_apify_tiktok_post(raw_post)
-            preprocessed = preprocess_payload(normalized_raw, skip_ads=request.skip_ads)
-            post_id = preprocessed.normalized.post_id
-            pipeline_result = run_pipeline(preprocessed)
+            preprocessed_posts.append(preprocess_payload(normalized_raw, skip_ads=request.skip_ads))
+        except Exception as exc:
+            item_results.append(
+                CollectTikTokItemResult(
+                    status="failed",
+                    error=f"preprocess failed: {exc}",
+                )
+            )
+
+    clusters = _cluster_preprocessed_trends(preprocessed_posts)
+
+    for cluster in clusters:
+        signal_id: str | None = None
+        representative = cluster["representative"]
+        post_id = representative.normalized.post_id
+        try:
+            pipeline_result = run_pipeline(representative)
             processed += 1
 
             signal_item = _build_trend_signal_item(
-                preprocessed=preprocessed,
+                preprocessed=representative,
                 pipeline_result=pipeline_result,
                 collected_at=collected_at,
+                cluster=cluster,
             )
             signal_id = signal_item["signal_id"]
             if repository:
@@ -1234,6 +1300,8 @@ def collect_tiktok_job(payload: CollectTikTokRequest | None = Body(default=None)
                     post_id=post_id,
                     status="saved" if repository else "processed",
                     signal_id=signal_id,
+                    cluster_id=cluster["cluster_id"],
+                    cluster_size=cluster["cluster_size"],
                 )
             )
         except Exception as exc:
@@ -1243,6 +1311,8 @@ def collect_tiktok_job(payload: CollectTikTokRequest | None = Body(default=None)
                     status="failed",
                     error=str(exc),
                     signal_id=signal_id,
+                    cluster_id=cluster["cluster_id"],
+                    cluster_size=cluster["cluster_size"],
                 )
             )
 
@@ -1250,6 +1320,7 @@ def collect_tiktok_job(payload: CollectTikTokRequest | None = Body(default=None)
     return CollectTikTokResponse(
         requested=results_per_page,
         collected=len(raw_posts),
+        clusters=len(clusters),
         processed=processed,
         saved=saved,
         failed=failed,
@@ -1297,17 +1368,122 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
+def _cluster_preprocessed_trends(preprocessed_posts: list[PreprocessResult]) -> list[dict[str, Any]]:
+    grouped: dict[str, list[PreprocessResult]] = {}
+    for preprocessed in preprocessed_posts:
+        cluster_key = _trend_cluster_key(preprocessed)
+        grouped.setdefault(cluster_key, []).append(preprocessed)
+
+    clusters: list[dict[str, Any]] = []
+    for cluster_key, members in grouped.items():
+        representative = max(members, key=_representative_score)
+        keywords = _cluster_keywords(members)
+        clusters.append(
+            {
+                "cluster_id": cluster_key,
+                "cluster_size": len(members),
+                "representative": representative,
+                "related_post_ids": [member.normalized.post_id for member in members],
+                "cluster_keywords": keywords,
+            }
+        )
+
+    return sorted(
+        clusters,
+        key=lambda cluster: (cluster["cluster_size"], _representative_score(cluster["representative"])),
+        reverse=True,
+    )
+
+
+def _trend_cluster_key(preprocessed: PreprocessResult) -> str:
+    trend = preprocessed.normalized
+    text_and_tags = f"{trend.text} {' '.join(trend.hashtag_names)} {trend.search_hashtag or ''}".lower()
+    bucket = _trend_bucket(text_and_tags)
+    anchor = _cluster_anchor_keyword(trend, bucket)
+    return f"{bucket}#{anchor}"
+
+
+def _trend_bucket(text: str) -> str:
+    if re.search(r"serum|세럼|ampoule|앰플|vitamin|비타민|hyaluronic|히알루론", text, re.I):
+        return "serum_ampoule"
+    if re.search(r"cream|kem|크림|gel|젤|barrier|장벽|ceramide|세라마이드|moistur", text, re.I):
+        return "cream_moisturizer"
+    if re.search(r"toner|토너|pad|패드", text, re.I):
+        return "toner_pad"
+    if re.search(r"cleanser|cleansing|클렌징|foam|폼", text, re.I):
+        return "cleanser"
+    if re.search(r"sun|uv|spf|선크림|chong nang|chống nắng", text, re.I):
+        return "suncare"
+    if re.search(r"lip|tint|립|틴트", text, re.I):
+        return "lip_makeup"
+    if re.search(r"hair|헤어|toc|tóc", text, re.I):
+        return "hair_body"
+    return "general_kbeauty"
+
+
+def _cluster_anchor_keyword(trend: NormalizedTrend, bucket: str) -> str:
+    if bucket != "general_kbeauty":
+        return bucket
+
+    candidates = [trend.search_hashtag or "", *trend.hashtag_names]
+    priority_tokens = {
+        "myphamhan",
+        "myphamhanquoc",
+        "kbeauty",
+        "koreanskincare",
+        "kbeautyskincare",
+        "skincare",
+        "goclamdep",
+        "beauty",
+        "reviewmyphamhan",
+    }
+    for candidate in candidates:
+        normalized = _normalize_cluster_token(candidate)
+        if normalized in priority_tokens:
+            return normalized
+
+    for candidate in candidates:
+        normalized = _normalize_cluster_token(candidate)
+        if normalized and normalized not in {"fyp", "viral", "xuhuong", "dailyvlog"}:
+            return normalized[:32]
+    return _trend_bucket(trend.text.lower())
+
+
+def _normalize_cluster_token(value: str) -> str:
+    normalized = re.sub(r"[^\w가-힣]+", "", (value or "").lower())
+    return normalized
+
+
+def _representative_score(preprocessed: PreprocessResult) -> float:
+    features = preprocessed.features
+    return (features.collect_rate * 3.0) + features.engagement_rate + (features.comment_ratio * 0.2)
+
+
+def _cluster_keywords(members: list[PreprocessResult]) -> list[str]:
+    counts: dict[str, int] = {}
+    for member in members:
+        values = [member.normalized.search_hashtag or "", *member.normalized.hashtag_names]
+        for value in values:
+            token = _normalize_cluster_token(value)
+            if token and token not in {"fyp", "viral", "xuhuong"}:
+                counts[token] = counts.get(token, 0) + 1
+
+    sorted_tokens = sorted(counts.items(), key=lambda item: item[1], reverse=True)
+    return [token for token, _ in sorted_tokens[:10]]
+
+
 def _build_trend_signal_item(
     *,
     preprocessed: PreprocessResult,
     pipeline_result: ProcessTrendResponse,
     collected_at: str,
+    cluster: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     trend = preprocessed.normalized
     signal_id = f"tiktok#{trend.post_id}#{collected_at}"
     ai_insight = pipeline_result.ai_insight
 
-    return {
+    item = {
         "signal_id": signal_id,
         "source": "tiktok",
         "post_id": trend.post_id,
@@ -1338,6 +1514,14 @@ def _build_trend_signal_item(
         "pipeline_status": "completed",
         "created_by": "hourly_collector",
     }
+
+    if cluster:
+        item["cluster_id"] = cluster["cluster_id"]
+        item["cluster_size"] = cluster["cluster_size"]
+        item["related_post_ids"] = cluster["related_post_ids"]
+        item["cluster_keywords"] = cluster["cluster_keywords"]
+
+    return item
 
 
 def _to_dashboard_item(product: dict[str, Any]) -> DashboardItem:
